@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -94,6 +96,7 @@ class BPFtrace
 public:
   BPFtrace(std::unique_ptr<Output> o = std::make_unique<TextOutput>(std::cout))
       : traceable_funcs_(get_traceable_funcs()),
+        instance_id_(next_instance_id_.fetch_add(1, std::memory_order_relaxed)),
         out_(std::move(o)),
         feature_(std::make_unique<BPFfeature>()),
         probe_matcher_(std::make_unique<ProbeMatcher>(this)),
@@ -175,6 +178,8 @@ public:
   std::map<libbpf::bpf_func_id, location> helper_use_loc_;
   // mapping traceable functions to modules (or "vmlinux") that they appear in
   FuncsModulesMap traceable_funcs_;
+  std::map<std::string, int> cached_prog_fds_;
+  uint64_t instance_id_;
   std::vector<std::unique_ptr<AttachedProbe>> attached_probes_;
 
   std::map<std::string, std::unique_ptr<PCAPwriter>> pcap_writers;
@@ -244,6 +249,7 @@ private:
   std::vector<uint8_t> find_empty_key(IMap &map, size_t size) const;
   bool has_iter_ = false;
   int epollfd_ = -1;
+  static std::atomic<uint64_t> next_instance_id_;
 
   std::unordered_map<std::string, std::unique_ptr<Dwarf>> dwarves_;
 };

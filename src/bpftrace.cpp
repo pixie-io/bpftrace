@@ -49,9 +49,13 @@ bool bt_verbose = false;
 bool bt_verbose2 = false;
 volatile sig_atomic_t BPFtrace::exitsig_recv = false;
 volatile sig_atomic_t BPFtrace::sigusr1_recv = false;
+std::atomic<uint64_t> BPFtrace::next_instance_id_{1};
 
 BPFtrace::~BPFtrace()
 {
+  attached_probes_.clear();
+  cached_prog_fds_.clear();
+
   for (const auto& pair : exe_sym_)
   {
     if (pair.second.second)
@@ -795,8 +799,8 @@ std::vector<std::unique_ptr<AttachedProbe>> BPFtrace::attach_usdt_probe(
 
   if (feature_->has_uprobe_refcnt() || !(file_activation && probe.path.size()))
   {
-    ret.emplace_back(
-        std::make_unique<AttachedProbe>(probe, func, pid, *feature_, *btf_));
+    ret.emplace_back(std::make_unique<AttachedProbe>(
+        probe, func, pid, *feature_, *btf_, &cached_prog_fds_, instance_id_));
     return ret;
   }
 
@@ -857,7 +861,7 @@ std::vector<std::unique_ptr<AttachedProbe>> BPFtrace::attach_usdt_probe(
       }
 
       ret.emplace_back(std::make_unique<AttachedProbe>(
-          probe, func, pid_parsed, *feature_, *btf_));
+          probe, func, pid_parsed, *feature_, *btf_, &cached_prog_fds_, instance_id_));
       break;
     }
   }
@@ -944,13 +948,13 @@ std::vector<std::unique_ptr<AttachedProbe>> BPFtrace::attach_probe(
              probe.type == ProbeType::asyncwatchpoint)
     {
       ret.emplace_back(std::make_unique<AttachedProbe>(
-          probe, *section, pid, *feature_, *btf_));
+          probe, *section, pid, *feature_, *btf_, &cached_prog_fds_, instance_id_));
       return ret;
     }
     else
     {
       ret.emplace_back(std::make_unique<AttachedProbe>(
-          probe, *section, safe_mode_, *feature_, *btf_));
+          probe, *section, safe_mode_, *feature_, *btf_, &cached_prog_fds_, instance_id_));
       return ret;
     }
   }
@@ -1193,7 +1197,10 @@ int BPFtrace::deploy(BpfBytecode bytecode)
       auto aps = attach_probe(*probes, bytecode_);
 
       if (aps.empty())
+      {
+        attached_probes_.clear();
         return -1;
+      }
 
       for (auto &ap : aps)
         attached_probes_.emplace_back(std::move(ap));
@@ -1208,10 +1215,36 @@ int BPFtrace::deploy(BpfBytecode bytecode)
       auto aps = attach_probe(*r_probes, bytecode_);
 
       if (aps.empty())
+      {
+        attached_probes_.clear();
         return -1;
+      }
 
       for (auto &ap : aps)
         attached_probes_.emplace_back(std::move(ap));
+    }
+  }
+
+  std::set<std::string> checked_clauses;
+  for (const auto &probe : resources.probes)
+  {
+    if (!checked_clauses.insert(probe.orig_name).second)
+      continue;
+
+    bool clause_attached = false;
+    for (const auto &ap : attached_probes_)
+    {
+      if (ap->probe().orig_name == probe.orig_name && ap->is_attached())
+      {
+        clause_attached = true;
+        break;
+      }
+    }
+    if (!clause_attached)
+    {
+      LOG(ERROR) << "Failed to attach any probe for: " << probe.orig_name;
+      attached_probes_.clear();
+      return -1;
     }
   }
 
