@@ -124,7 +124,8 @@ void AttachedProbe::attach_kfunc(void)
 
 int AttachedProbe::detach_kfunc(void)
 {
-  close(tracing_fd_);
+  if (tracing_fd_ >= 0)
+    close(tracing_fd_);
   return 0;
 }
 
@@ -143,7 +144,8 @@ void AttachedProbe::attach_iter(void)
 
 int AttachedProbe::detach_iter(void)
 {
-  close(linkfd_);
+  if (linkfd_ >= 0)
+    close(linkfd_);
   return 0;
 }
 
@@ -151,56 +153,80 @@ AttachedProbe::AttachedProbe(Probe &probe,
                              std::tuple<uint8_t *, uintptr_t> func,
                              bool safe_mode,
                              BPFfeature &feature,
-                             BTF &btf)
-    : probe_(probe), func_(func), btf_(btf)
+                             BTF &btf,
+                             std::map<std::string, int> *cached_prog_fds,
+                             uint64_t instance_id)
+    : probe_(probe),
+      func_(func),
+      btf_(btf),
+      cached_prog_fds_(cached_prog_fds),
+      instance_id_(instance_id)
 {
   load_prog(feature);
   if (bt_verbose)
     std::cerr << "Attaching " << probe_.orig_name << std::endl;
-  switch (probe_.type)
+  try
   {
-    case ProbeType::special:
-      // If BPF_PROG_TYPE_RAW_TRACEPOINT is available, no need to attach prog
-      // to anything -- we will simply BPF_PROG_RUN it
-      if (!feature.has_raw_tp_special())
+    switch (probe_.type)
+    {
+      case ProbeType::special:
+        // If BPF_PROG_TYPE_RAW_TRACEPOINT is available, no need to attach prog
+        // to anything -- we will simply BPF_PROG_RUN it
+        if (!feature.has_raw_tp_special())
+          attach_uprobe(safe_mode);
+        break;
+      case ProbeType::kprobe:
+        attach_kprobe(safe_mode);
+        break;
+      case ProbeType::kretprobe:
+        check_banned_kretprobes(probe_.attach_point);
+        attach_kprobe(safe_mode);
+        break;
+      case ProbeType::uprobe:
+      case ProbeType::uretprobe:
         attach_uprobe(safe_mode);
-      break;
-    case ProbeType::kprobe:
-      attach_kprobe(safe_mode);
-      break;
-    case ProbeType::kretprobe:
-      check_banned_kretprobes(probe_.attach_point);
-      attach_kprobe(safe_mode);
-      break;
-    case ProbeType::uprobe:
-    case ProbeType::uretprobe:
-      attach_uprobe(safe_mode);
-      break;
-    case ProbeType::tracepoint:
-      attach_tracepoint();
-      break;
-    case ProbeType::profile:
-      attach_profile();
-      break;
-    case ProbeType::interval:
-      attach_interval();
-      break;
-    case ProbeType::software:
-      attach_software();
-      break;
-    case ProbeType::hardware:
-      attach_hardware();
-      break;
-    case ProbeType::kfunc:
-    case ProbeType::kretfunc:
-      attach_kfunc();
-      break;
-    case ProbeType::iter:
-      attach_iter();
-      break;
-    default:
-      LOG(FATAL) << "invalid attached probe type \""
-                 << probetypeName(probe_.type) << "\"";
+        break;
+      case ProbeType::tracepoint:
+        attach_tracepoint();
+        break;
+      case ProbeType::profile:
+        attach_profile();
+        break;
+      case ProbeType::interval:
+        attach_interval();
+        break;
+      case ProbeType::software:
+        attach_software();
+        break;
+      case ProbeType::hardware:
+        attach_hardware();
+        break;
+      case ProbeType::kfunc:
+      case ProbeType::kretfunc:
+        attach_kfunc();
+        break;
+      case ProbeType::iter:
+        attach_iter();
+        break;
+      default:
+        LOG(FATAL) << "invalid attached probe type \""
+                   << probetypeName(probe_.type) << "\"";
+    }
+  }
+  catch (...)
+  {
+    for (int perf_event_fd : perf_event_fds_)
+      bpf_close_perf_event_fd(perf_event_fd);
+    perf_event_fds_.clear();
+    if (usdt_destructor_)
+      usdt_destructor_();
+    if (close_progfd_ && progfd_ >= 0)
+    {
+      erase_cached_progfd();
+      close(progfd_);
+      progfd_ = -1;
+    }
+    throw;
   }
 }
 
@@ -208,22 +234,46 @@ AttachedProbe::AttachedProbe(Probe &probe,
                              std::tuple<uint8_t *, uintptr_t> func,
                              int pid,
                              BPFfeature &feature,
-                             BTF &btf)
-    : probe_(probe), func_(func), btf_(btf)
+                             BTF &btf,
+                             std::map<std::string, int> *cached_prog_fds,
+                             uint64_t instance_id)
+    : probe_(probe),
+      func_(func),
+      btf_(btf),
+      cached_prog_fds_(cached_prog_fds),
+      instance_id_(instance_id)
 {
   load_prog(feature);
-  switch (probe_.type)
+  try
   {
-    case ProbeType::usdt:
-      attach_usdt(pid, feature);
-      break;
-    case ProbeType::watchpoint:
-    case ProbeType::asyncwatchpoint:
-      attach_watchpoint(pid, probe.mode);
-      break;
-    default:
-      LOG(FATAL) << "invalid attached probe type \""
-                 << probetypeName(probe_.type) << "\"";
+    switch (probe_.type)
+    {
+      case ProbeType::usdt:
+        attach_usdt(pid, feature);
+        break;
+      case ProbeType::watchpoint:
+      case ProbeType::asyncwatchpoint:
+        attach_watchpoint(pid, probe.mode);
+        break;
+      default:
+        LOG(FATAL) << "invalid attached probe type \""
+                   << probetypeName(probe_.type) << "\"";
+    }
+  }
+  catch (...)
+  {
+    for (int perf_event_fd : perf_event_fds_)
+      bpf_close_perf_event_fd(perf_event_fd);
+    perf_event_fds_.clear();
+    if (usdt_destructor_)
+      usdt_destructor_();
+    if (close_progfd_ && progfd_ >= 0)
+    {
+      erase_cached_progfd();
+      close(progfd_);
+      progfd_ = -1;
+    }
+    throw;
   }
 }
 
@@ -243,9 +293,14 @@ AttachedProbe::~AttachedProbe()
     case ProbeType::kprobe:
     case ProbeType::kretprobe:
       if (probe_.funcs.empty())
-        err = bpf_detach_kprobe(eventname().c_str());
-      else
+      {
+        if (!perf_event_fds_.empty())
+          err = bpf_detach_kprobe(eventname().c_str());
+      }
+      else if (linkfd_ >= 0)
+      {
         close(linkfd_);
+      }
       break;
     case ProbeType::kfunc:
     case ProbeType::kretfunc:
@@ -259,10 +314,12 @@ AttachedProbe::~AttachedProbe()
     case ProbeType::usdt:
       if (usdt_destructor_)
         usdt_destructor_();
-      err = bpf_detach_uprobe(eventname().c_str());
+      if (!perf_event_fds_.empty())
+        err = bpf_detach_uprobe(eventname().c_str());
       break;
     case ProbeType::tracepoint:
-      err = bpf_detach_tracepoint(probe_.path.c_str(), eventname().c_str());
+      if (!perf_event_fds_.empty())
+        err = bpf_detach_tracepoint(probe_.path.c_str(), eventname().c_str());
       break;
     case ProbeType::special:
     case ProbeType::profile:
@@ -280,7 +337,10 @@ AttachedProbe::~AttachedProbe()
     LOG(ERROR) << "failed to detach probe: " << probe_.name;
 
   if (close_progfd_ && progfd_ >= 0)
+  {
+    erase_cached_progfd();
     close(progfd_);
+  }
 }
 
 const Probe &AttachedProbe::probe() const
@@ -308,21 +368,41 @@ std::string AttachedProbe::eventprefix() const
 
 std::string AttachedProbe::eventname() const
 {
+  // Linux trace_probe.h caps MAX_EVENT_NAME_LEN at 64 (including NUL), and BCC
+  // appends "_<pid>" (~8 chars). Cap eventname() at 52 chars by truncating the
+  // sanitized base name while preserving prefix, offset, index, and instance_id.
+  constexpr size_t kMaxEventNameLen = 52;
   std::ostringstream offset_str;
-  std::string index_str = "_" + std::to_string(probe_.index);
+  std::string index_str =
+      "_" + std::to_string(probe_.index) + "_" + std::to_string(instance_id_);
+  auto build_eventname = [&](const std::string &raw_name) {
+    std::string prefix = eventprefix();
+    std::string suffix = "_" + offset_str.str() + index_str;
+    std::string base = sanitise(raw_name);
+    if (prefix.size() + suffix.size() >= kMaxEventNameLen)
+    {
+      base.clear();
+    }
+    else
+    {
+      size_t max_base_len = kMaxEventNameLen - prefix.size() - suffix.size();
+      if (base.size() > max_base_len)
+        base.resize(max_base_len);
+    }
+    return prefix + base + suffix;
+  };
   switch (probe_.type)
   {
     case ProbeType::kprobe:
     case ProbeType::kretprobe:
       offset_str << std::hex << offset_;
-      return eventprefix() + sanitise(probe_.attach_point) + "_" +
-             offset_str.str() + index_str;
+      return build_eventname(probe_.attach_point);
     case ProbeType::special:
     case ProbeType::uprobe:
     case ProbeType::uretprobe:
     case ProbeType::usdt:
       offset_str << std::hex << offset_;
-      return eventprefix() + sanitise(probe_.path) + "_" + offset_str.str() + index_str;
+      return build_eventname(probe_.path);
     case ProbeType::tracepoint:
       return probe_.attach_point;
     default:
@@ -595,10 +675,11 @@ void AttachedProbe::resolve_offset_kprobe(bool safe_mode)
       path, symbol, sym_offset, func_offset, safe_mode, probe_.type);
 }
 
-std::map<std::string, int> AttachedProbe::cached_prog_fds_;
-
 bool AttachedProbe::use_cached_progfd(void)
 {
+  if (!cached_prog_fds_)
+    return false;
+
   // Enabled for so far only for kprobes/kretprobes
   if (probe_.type != ProbeType::kprobe && probe_.type != ProbeType::kretprobe)
     return false;
@@ -613,9 +694,9 @@ bool AttachedProbe::use_cached_progfd(void)
   // fd as probe's progfd_.
   // This way we prevent multiple copies of the same program
   // loaded for wildcard probe.
-  auto search = cached_prog_fds_.find(probe_.orig_name);
+  auto search = cached_prog_fds_->find(probe_.orig_name);
 
-  if (search != cached_prog_fds_.end())
+  if (search != cached_prog_fds_->end())
   {
     progfd_ = search->second;
     close_progfd_ = false;
@@ -627,9 +708,22 @@ bool AttachedProbe::use_cached_progfd(void)
 
 void AttachedProbe::cache_progfd(void)
 {
+  if (!cached_prog_fds_)
+    return;
   if (probe_.type != ProbeType::kprobe && probe_.type != ProbeType::kretprobe)
     return;
-  cached_prog_fds_[probe_.orig_name] = progfd_;
+  if (!has_wildcard(probe_.orig_name) || probe_.need_expansion)
+    return;
+  (*cached_prog_fds_)[probe_.orig_name] = progfd_;
+}
+
+void AttachedProbe::erase_cached_progfd(void)
+{
+  if (!cached_prog_fds_ || progfd_ < 0)
+    return;
+  auto it = cached_prog_fds_->find(probe_.orig_name);
+  if (it != cached_prog_fds_->end() && it->second == progfd_)
+    cached_prog_fds_->erase(it);
 }
 
 namespace {
@@ -886,6 +980,7 @@ void AttachedProbe::attach_kprobe(bool safe_mode)
       // an explicit match failed, so fail as the user must have wanted it
       throw std::runtime_error("Error attaching probe: '" + probe_.name + "'");
     }
+    return;
   }
 
   perf_event_fds_.push_back(perf_event_fd);
@@ -1085,10 +1180,14 @@ void AttachedProbe::attach_tracepoint()
   int perf_event_fd = bpf_attach_tracepoint(progfd_, probe_.path.c_str(),
       eventname().c_str());
 
-  if (perf_event_fd < 0 && probe_.name == probe_.orig_name)
+  if (perf_event_fd < 0)
   {
-    // do not fail if there are other attach points where attaching may succeed
-    throw std::runtime_error("Error attaching probe: " + probe_.name);
+    if (probe_.name == probe_.orig_name)
+    {
+      // do not fail if there are other attach points where attaching may succeed
+      throw std::runtime_error("Error attaching probe: " + probe_.name);
+    }
+    return;
   }
 
   perf_event_fds_.push_back(perf_event_fd);

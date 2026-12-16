@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -24,18 +26,26 @@ public:
                 std::tuple<uint8_t *, uintptr_t> func,
                 bool safe_mode,
                 BPFfeature &feature,
-                BTF &btf);
+                BTF &btf,
+                std::map<std::string, int> *cached_prog_fds = nullptr,
+                uint64_t instance_id = 0);
   AttachedProbe(Probe &probe,
                 std::tuple<uint8_t *, uintptr_t> func,
                 int pid,
                 BPFfeature &feature,
-                BTF &btf);
+                BTF &btf,
+                std::map<std::string, int> *cached_prog_fds = nullptr,
+                uint64_t instance_id = 0);
   ~AttachedProbe();
   AttachedProbe(const AttachedProbe &) = delete;
   AttachedProbe &operator=(const AttachedProbe &) = delete;
 
   const Probe &probe() const;
   int progfd() const;
+  bool is_attached() const
+  {
+    return !perf_event_fds_.empty() || linkfd_ >= 0 || tracing_fd_ >= 0;
+  }
   int linkfd_ = -1;
 
 private:
@@ -74,9 +84,9 @@ private:
   void attach_iter(void);
   int detach_iter(void);
 
-  static std::map<std::string, int> cached_prog_fds_;
   bool use_cached_progfd(void);
   void cache_progfd(void);
+  void erase_cached_progfd(void);
 
   Probe &probe_;
   std::tuple<uint8_t *, uintptr_t> func_;
@@ -88,6 +98,8 @@ private:
   std::function<void()> usdt_destructor_;
 
   BTF &btf_;
+  std::map<std::string, int> *cached_prog_fds_ = nullptr;
+  uint64_t instance_id_ = 0;
 };
 
 class HelperVerifierError : public std::runtime_error
